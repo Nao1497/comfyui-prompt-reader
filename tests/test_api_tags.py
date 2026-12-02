@@ -30,6 +30,34 @@ def test_short_query_uses_fallback(client):
     assert _names(client.get("/tags/search", params={"q": "1g"})) == ["1girl"]
 
 
+def test_short_japanese_query_uses_gram_index(client):
+    upload(client)
+    assert _names(client.get("/tags/search", params={"q": "笑"})) == ["smile"]
+    assert _names(client.get("/tags/search", params={"q": "長髪"})) == ["long_hair"]
+    assert _names(client.get("/tags/search", params={"q": "ミク"})) == ["hatsune_miku_(cosplay)"]
+    assert _names(client.get("/tags/search", params={"q": "女"})) == ["1girl"]
+    assert _names(client.get("/tags/search", params={"q": "ヘア"})) == ["long_hair"]
+    assert _names(client.get("/tags/search", params={"q": "（コ"})) == ["hatsune_miku_(cosplay)"]
+    assert _names(client.get("/tags/search", params={"q": "笑", "category": 4})) == []
+    assert _names(client.get("/tags/search", params={"q": "髪長"})) == []
+
+
+def test_short_japanese_query_order_and_filters(client):
+    upload(client, rows=[
+        row("low", 0, 10, other_names="猫耳"),
+        row("high", 0, 1000, other_names="黒猫"),
+        row("mid", 4, 100, other_names="猫"),
+    ])
+    assert _names(client.get("/tags/search", params={"q": "猫"})) == ["high", "mid", "low"]
+    assert _names(client.get("/tags/search", params={"q": "猫", "limit": 2})) == ["high", "mid"]
+    assert _names(client.get("/tags/search", params={"q": "猫", "category": 4})) == ["mid"]
+    assert _names(client.get("/tags/search", params={"q": "猫耳"})) == ["low"]
+    # a re-import replaces the index together with the dictionary
+    upload(client, rows=[row("only", 0, 5, other_names="犬")])
+    assert _names(client.get("/tags/search", params={"q": "猫"})) == []
+    assert _names(client.get("/tags/search", params={"q": "犬"})) == ["only"]
+
+
 def test_empty_query_returns_most_posted(client):
     upload(client)
     names = _names(client.get("/tags/search", params={"limit": 3}))

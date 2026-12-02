@@ -480,6 +480,10 @@ def rebuild_fts(conn: sqlite3.Connection) -> None:
         conn.execute("INSERT INTO tags_fts(tags_fts) VALUES ('rebuild')")
 
 
+def rebuild_tag_grams(conn: sqlite3.Connection) -> int:
+    return db.rebuild_tag_grams(conn)
+
+
 def insert_tag_import(conn: sqlite3.Connection, run: TagImport) -> int:
     cur = conn.execute(
         """
@@ -546,13 +550,20 @@ def search_tags(
     """Search every imported column; ``query`` must already be normalised (design §7).
 
     Uses the FTS5 trigram index when present and the query has at least three
-    characters (the trigram minimum); otherwise falls back to LIKE.
+    characters (the trigram minimum). A one- or two-character query with a non-ASCII
+    character (typically Japanese) reads tag_grams; other short queries use LIKE.
     """
     extra, params = _tag_filters(category, source)
     if not query:
         rows = conn.execute(
             _TAG_SELECT + " WHERE 1 = 1" + extra + " ORDER BY t.post_count DESC, t.id LIMIT ?",
             params + [limit],
+        ).fetchall()
+    elif db.uses_short_grams(query):
+        rows = conn.execute(
+            _TAG_SELECT.replace(" FROM tags t", " FROM tag_grams g JOIN tags t ON t.id = g.tag_id")
+            + " WHERE g.gram = ?" + extra + " ORDER BY g.post_count DESC, g.tag_id LIMIT ?",
+            [query.lower()] + params + [limit],
         ).fetchall()
     elif len(query) >= 3 and db.fts_available(conn):
         phrase = '"' + query.replace('"', '""') + '"'
@@ -622,6 +633,7 @@ def insert_lora_tag(conn: sqlite3.Connection, name: str, name_normalized: str, l
         (name, name_normalized, lora_id, now, now),
     )
     tag_id = int(cur.lastrowid)
+    db.insert_tag_grams(conn, tag_id, 0, name_normalized)
     if db.fts_available(conn):
         conn.execute(
             "INSERT INTO tags_fts (rowid, name_normalized, aliases, other_names, category_name)"

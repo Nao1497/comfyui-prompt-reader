@@ -176,6 +176,8 @@ def run_import(conn: sqlite3.Connection, stream: IO[str], file_name: str | None)
 
         repository.rebuild_fts(conn)
         timer.mark("fts")
+        repository.rebuild_tag_grams(conn)
+        timer.mark("grams")
         ensure_prompt_tokens(conn)
         linked = repository.rebuild_image_tags(conn)
         timer.mark("link")

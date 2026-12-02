@@ -180,9 +180,99 @@ CREATE VIRTUAL TABLE IF NOT EXISTS tags_fts USING fts5(
 """
 
 
+# Unigrams and bigrams that contain a non-ASCII character, one row per (gram, tag).
+# The trigram index cannot answer queries shorter than three characters, and LIKE
+# over a million rows is a full scan when few rows match (a rare kanji pair). The
+# key order lets a short query read the first ``limit`` hits by post_count directly.
+# ASCII-only grams are left out: they would make the table about seven times larger,
+# and short ASCII queries usually match early in the post_count order anyway.
+GRAM_SCHEMA = """
+CREATE TABLE IF NOT EXISTS tag_grams (
+    gram       TEXT    NOT NULL,
+    post_count INTEGER NOT NULL,
+    tag_id     INTEGER NOT NULL,
+    PRIMARY KEY (gram, post_count DESC, tag_id)
+) WITHOUT ROWID;
+"""
+
+# Columns searched by the dictionary search, in tags_fts and tag_grams alike.
+SEARCH_COLUMNS = ("name_normalized", "aliases", "other_names", "category_name")
+MAX_GRAM = 2
+
+
+def short_grams(*values: str) -> set[str]:
+    """Distinct lowercased substrings of 1-2 characters that contain a non-ASCII character."""
+    grams: set[str] = set()
+    for value in values:
+        if not value or value.isascii():
+            continue
+        s = value.lower()
+        for i, ch in enumerate(s):
+            if not ch.isascii():
+                grams.add(ch)
+            pair = s[i:i + 2]
+            if len(pair) == 2 and not pair.isascii():
+                grams.add(pair)
+    return grams
+
+
+def uses_short_grams(query: str) -> bool:
+    """True when ``query`` is answered from tag_grams rather than FTS or LIKE."""
+    return 0 < len(query) <= MAX_GRAM and not query.isascii()
+
+
+def rebuild_tag_grams(conn: sqlite3.Connection) -> int:
+    """Recreate tag_grams from every tag; return the number of rows written.
+
+    Rows are staged unsorted and then copied in key order, which is much faster than
+    inserting into the clustered key at random. Runs inside the caller's transaction.
+    """
+    conn.execute("DROP TABLE IF EXISTS temp.gram_stage")
+    conn.execute("CREATE TEMP TABLE gram_stage (gram TEXT, post_count INTEGER, tag_id INTEGER)")
+    cols = ", ".join(SEARCH_COLUMNS)
+    batch: list[tuple[str, int, int]] = []
+    # Only rows with a multi-byte character can yield a gram; skip the rest in SQL.
+    non_ascii = " OR ".join(f"length(CAST({c} AS BLOB)) <> length({c})" for c in SEARCH_COLUMNS)
+    for row in conn.execute(f"SELECT id, post_count, {cols} FROM tags WHERE {non_ascii}").fetchall():
+        tag_id, post_count = row[0], row[1]
+        for gram in short_grams(*row[2:]):
+            batch.append((gram, post_count, tag_id))
+        if len(batch) >= 50000:
+            conn.executemany("INSERT INTO gram_stage VALUES (?, ?, ?)", batch)
+            batch.clear()
+    if batch:
+        conn.executemany("INSERT INTO gram_stage VALUES (?, ?, ?)", batch)
+    conn.execute("DELETE FROM tag_grams")
+    cur = conn.execute(
+        "INSERT INTO tag_grams SELECT gram, post_count, tag_id FROM gram_stage"
+        " ORDER BY gram, post_count DESC, tag_id"
+    )
+    conn.execute("DROP TABLE temp.gram_stage")
+    return int(cur.rowcount)
+
+
+def insert_tag_grams(conn: sqlite3.Connection, tag_id: int, post_count: int, *values: str) -> None:
+    conn.executemany(
+        "INSERT OR IGNORE INTO tag_grams (gram, post_count, tag_id) VALUES (?, ?, ?)",
+        [(g, post_count, tag_id) for g in short_grams(*values)],
+    )
+
+
+def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
+    row = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)).fetchone()
+    return row is not None
+
+
 def init_schema(conn: sqlite3.Connection) -> None:
     """Create tables and indexes if they do not exist, then add any missing columns."""
+    had_grams = _table_exists(conn, "tag_grams")
     conn.executescript(SCHEMA)
+    conn.executescript(GRAM_SCHEMA)
+    if not had_grams and conn.execute("SELECT 1 FROM tags LIMIT 1").fetchone():
+        # A dictionary imported before tag_grams existed: index it once now.
+        log = logging.getLogger(__name__)
+        log.info("building the short-query tag index for the existing dictionary")
+        log.info("short-query tag index: %s rows", rebuild_tag_grams(conn))
     for table, column, decl in MIGRATIONS:
         existing = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
         if column not in existing:

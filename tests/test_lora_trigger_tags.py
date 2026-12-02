@@ -39,6 +39,14 @@ def test_trigger_words_are_registered_and_linked_without_rescan(client, scan_roo
     assert [t["name"] for t in _search(client, q="artist zed")] == ["by artist zed"]
 
 
+def test_short_japanese_trigger_word_is_searchable(client, scan_root):
+    make_png(scan_root / "a.png", prompt=with_loras(standard("1girl", "x"), ("s.safetensors", 1, 1)), seed=1)
+    client.post("/scan")
+    client.put(f"/loras/{_lora_id(client)}", json={"trigger_words": "和風スタイル"})
+    assert [t["name"] for t in _search(client, q="和風")] == ["和風スタイル"]
+    assert [t["name"] for t in _search(client, q="ル")] == ["和風スタイル"]
+
+
 def test_registration_survives_csv_import_and_does_not_duplicate(client, scan_root):
     make_png(scan_root / "a.png", prompt=standard("sksartstyle, long hair", "x"))
     client.post("/scan")
